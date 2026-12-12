@@ -4,6 +4,8 @@
 
 A command-line tool for managing files on **Quark Cloud Drive** (夸克网盘).
 
+> This repository is an **independent fork** of [zhangjingwei/kuake_cli](https://github.com/zhangjingwei/kuake_cli). Versioning restarts at **v1.0**; prebuilt artifacts are published to this repository's [Releases](https://github.com/M-Ydc/kuake_cli/releases). Thanks to the original author and all contributors — the project remains AGPL-3.0 licensed.
+
 ## Open source notice
 
 This project is licensed under **AGPL-3.0**. **Commercial use** (including SaaS and integration into commercial products) requires a separate license. Source code is available from this repository; run `./build.sh` to build binaries for multiple platforms locally. Issues and pull requests are welcome.
@@ -18,19 +20,17 @@ This project is licensed under **AGPL-3.0**. **Commercial use** (including SaaS 
 - [Development](#development)
 - [Disclaimer](#disclaimer)
 - [License](#license)
-- [Star history](#star-history)
-- [Contributors](#contributors)
 
 ## Features
 
 - User profile, directory listing, file metadata, upload/download, create folder, move/copy/rename/delete
 - Create and revoke shares, list shares, save others’ shares to your drive
-- JSON output and pipe-friendly mode (e.g. with `jq`); optional **OpenClaw** skill ([openclaw/kuake_skill/](openclaw/kuake_skill/)): install `kuake` from [Releases](https://github.com/zhangjingwei/kuake_cli/releases), add it to `PATH`, set `KUAKE_COOKIE` (see [openclaw/kuake_skill/SKILL.md](openclaw/kuake_skill/SKILL.md) and [docs/cli.md](docs/cli.md))
+- JSON output and pipe-friendly mode (e.g. with `jq`); optional **OpenClaw** skill ([openclaw/kuake_skill/](openclaw/kuake_skill/)): install `kuake` from [Releases](https://github.com/M-Ydc/kuake_cli/releases), add it to `PATH`, set `KUAKE_COOKIE` (see [openclaw/kuake_skill/SKILL.md](openclaw/kuake_skill/SKILL.md) and [docs/cli.md](docs/cli.md))
 - **`kuake-mcp` MCP server**: a stdio MCP server exposing the 14 drive operations as MCP tools for clients like Claude Code. An env-driven blacklist (`KUAKE_DENY_OPS` / `KUAKE_DENY_PATHS` / `KUAKE_DENY_EXTS` / `KUAKE_MAX_UPLOAD_MB` / `KUAKE_DOWNLOAD_DIR`) restricts which operations and paths the MCP client can reach (see [.mcp.json.example](.mcp.json.example))
 
-> **v1.5.0 BREAKING:** `config.json` support has been removed; the `-c, --config` flag is gone. Credentials may come from `KUAKE_COOKIE`, `KUAKE_PUS+KUAKE_PUUS`, or `-cookies`. Migrate old tokens to one of these sources (a `.env` file works).
+Credentials are read from `KUAKE_COOKIE`, `KUAKE_PUS+KUAKE_PUUS`, or `-cookies`. `config.json` and the `-c, --config` flag are no longer supported — move old credentials to an environment variable or a `.env` file.
 
-> **Authentication availability:** The [v1.5.0 release](https://github.com/zhangjingwei/kuake_cli/releases/tag/v1.5.0) **does not support** `kuake auth save`, `auth status`, or `auth clear`. Use environment variables or `.env` with that release. These persistence commands are included in **v1.6.0 and later**, and are also available in current `main` source builds.
+Every release from this repository (v1.0 onwards) includes the `kuake auth save` / `auth status` / `auth clear` persistence commands. The upstream **v1.5.0 release** does not; use environment variables or `.env` with that release.
 
 For full CLI usage see [docs/cli.md](docs/cli.md). Copy [.env.example](.env.example) as a template for environment variables. If a `.env` file exists, `kuake` loads it from the current working directory after parsing flags (set `KUAKE_LOAD_DOTENV=0` to disable). Values already exported in the shell are not overwritten.
 
@@ -51,7 +51,7 @@ More documentation:
 Requires **Go 1.25+** (as in `go.mod`) and Git.
 
 ```bash
-git clone https://github.com/zhangjingwei/kuake_cli.git
+git clone https://github.com/M-Ydc/kuake_cli.git
 cd kuake_cli
 chmod +x build.sh
 ./build.sh
@@ -61,13 +61,13 @@ Artifacts are written under `dist/`: CLI as `kuake-{version}-{os}-{arch}` and MC
 
 ### Prebuilt binaries
 
-Download the archive for your OS from [Releases](https://github.com/zhangjingwei/kuake_cli/releases). Exact filenames follow the release page for each version.
+Download the archive for your OS from this repository's [Releases](https://github.com/M-Ydc/kuake_cli/releases). Exact filenames follow the release page for each version.
 
-Directory downloads support concurrency, per-file progress and resume. Bytes are written **in place at the final destination**, so peak disk usage is only 1× the file size; re-running the same command skips a file whose size already matches. An existing file of a different size is never overwritten — it is renamed to `name.kuake-backup-<timestamp>` and kept. Large single files (16MiB and up) are fetched over 16 parallel Range connections by default; tune with `--parts 1..64` or `KUAKE_DOWNLOAD_PARALLEL`. Download links are requested with the desktop client identity so that the member-speed channel is actually used.
+Directory downloads support concurrency, per-file progress and resume. Bytes are written **in place at the final destination**, so peak disk usage is only 1× the file size; re-running the same command skips a file already proven complete. An existing file that cannot be attributed to a finished download is never overwritten — it is renamed to `name.kuake-backup-<timestamp>` and kept. Large single files (16MiB and up) are fetched over 16 parallel Range connections by default; tune with `--parts 1..64` or `KUAKE_DOWNLOAD_PARALLEL`. Download links are requested with the desktop client identity so that the member-speed channel is actually used.
 
 ## Quick start
 
-These steps work with the **v1.5.0 release** and current `main`:
+These steps work with every version of this repository:
 
 1. Copy [.env.example](.env.example) to `.env`, uncomment `KUAKE_COOKIE`, and fill in the complete Cookie copied from your browser. Keep `.env` in the directory where you run the command, or set the `KUAKE_COOKIE` environment variable directly. **Do not commit or share files containing your Cookie.**
 2. In the project directory (adjust the binary name for your build):
@@ -78,7 +78,7 @@ These steps work with the **v1.5.0 release** and current `main`:
 ./kuake upload "file.txt" "/file.txt"
 ```
 
-**v1.6.0 and later:** After setting the Cookie, run `./kuake auth save` to persist it, `./kuake auth status` to inspect its status, or `./kuake auth clear` to remove it. The stored file uses mode `0600` on Linux/macOS and a protected, current-user-only ACL on Windows; these commands do not print Cookie values. Run `./kuake --help` first and check that the command list includes `auth <save|status|clear>`.
+**Credential persistence:** After setting the Cookie, run `./kuake auth save` to persist it, `./kuake auth status` to inspect its status, or `./kuake auth clear` to remove it. The stored file uses mode `0600` on Linux/macOS and a protected, current-user-only ACL on Windows; these commands do not print Cookie values. See the [CLI documentation](docs/cli.md#cookie-持久化v160-及以上版本).
 
 See [docs/cli.md](docs/cli.md) for flags and credential fallbacks. For running from source during development, see **Development** below.
 
@@ -89,7 +89,7 @@ See [docs/cli.md](docs/cli.md) for flags and credential fallbacks. For running f
 | [docs/cli.md](docs/cli.md) | CLI configuration, commands, JSON conventions, examples |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | Release history |
 | [docs/DISCLAIMER.md](docs/DISCLAIMER.md) | Full disclaimer |
-| [openclaw/kuake_skill/](openclaw/kuake_skill/) | **OpenClaw users:** add the folder that contains `SKILL.md` to your OpenClaw skill paths; install `kuake` from [Releases](https://github.com/zhangjingwei/kuake_cli/releases) and `PATH`, configure `KUAKE_COOKIE` per [docs/cli.md](docs/cli.md). No other files from this repo are required. |
+| [openclaw/kuake_skill/](openclaw/kuake_skill/) | **OpenClaw users:** add the folder that contains `SKILL.md` to your OpenClaw skill paths; install `kuake` from [Releases](https://github.com/M-Ydc/kuake_cli/releases) and `PATH`, configure `KUAKE_COOKIE` per [docs/cli.md](docs/cli.md). No other files from this repo are required. |
 | [.mcp.json.example](.mcp.json.example) | Claude Code MCP integration template for `kuake-mcp`: shows `KUAKE_COOKIE` plus blacklist/sandbox env vars. Copy to `.mcp.json` with your real cookie (already in `.gitignore`). |
 
 ## Development
@@ -109,6 +109,12 @@ Lint rules live in [.golangci.yml](.golangci.yml). Install the linter with e.g. 
 go get github.com/zhangjingwei/kuake_cli@latest
 ```
 
+> The module path still follows the upstream `go.mod`; this fork did not rename it. To depend on this repository instead, add a `replace` directive in your own `go.mod`:
+>
+> ```
+> replace github.com/zhangjingwei/kuake_cli => github.com/M-Ydc/kuake_cli v1.0.0
+> ```
+
 ## Disclaimer
 
 This tool is an **unofficial** third-party project and is not affiliated with Quark Cloud Drive. Use may involve account risk, data loss, or breakage when APIs change—**use at your own risk**. By using the software you acknowledge the full terms in [docs/DISCLAIMER.md](docs/DISCLAIMER.md).
@@ -117,12 +123,6 @@ This tool is an **unofficial** third-party project and is not affiliated with Qu
 
 This project is under **AGPL-3.0**; see [LICENSE](LICENSE). Derivative works must use the same license. **Commercial use** requires permission from the maintainers.
 
-## Star history
-
-[![Star History Chart](https://api.star-history.com/chart?repos=zhangjingwei/kuake_cli&type=date&legend=top-left)](https://www.star-history.com/?type=date&repos=zhangjingwei%2Fkuake_cli)
-
-## Contributors
-
-Thanks to everyone who participates via issues and pull requests. Full statistics: [Contributors](https://github.com/zhangjingwei/kuake_cli/graphs/contributors).
+The original work and its copyright belong to [zhangjingwei](https://github.com/zhangjingwei/kuake_cli).
 
 Issues and pull requests are welcome.

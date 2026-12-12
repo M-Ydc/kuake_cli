@@ -22,6 +22,13 @@
   传输被截断会报错并保留现场供续传，不会把残缺文件当成品交付。
 - 旧版本遗留在缓存中的 `data.part` 不再被使用，也不会自动迁移。
 
+### 文档与仓库口径
+
+- README（中/英）改写为本 fork 口径：Releases、`git clone` 等指向本仓库，顶部声明 fork 来源与
+  原作者归属；移除只反映上游数据的 Star History、贡献者统计与上游「相关项目」推广。
+  `go get` 路径保持 `github.com/zhangjingwei/kuake_cli`（与 `go.mod` 的 module 名一致），
+  并给出改用本仓库所需的 `replace` 写法。
+
 ### 下载提速与正确性
 
 - **HTTP/2 连接轮换不再终止下载**：服务端按累计流数发 GOAWAY（实测在 1999 流附近），
