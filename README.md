@@ -27,6 +27,13 @@
 - 分享创建与取消、分享列表、转存他人分享
 - JSON 输出、管道模式（与 `jq` 等组合）；可选 **OpenClaw** 技能（见 [openclaw/kuake_skill/](openclaw/kuake_skill/)）：普通用户只需安装 [Releases](https://github.com/M-Ydc/kuake_cli/releases) 中的 `kuake`、配置 `PATH` 与 `KUAKE_COOKIE`（说明见 [openclaw/kuake_skill/SKILL.md](openclaw/kuake_skill/SKILL.md) 与 [docs/cli.md](docs/cli.md)）
 - **`kuake-mcp` MCP server**：以 stdio 方式将 14 个网盘操作暴露为 MCP 工具，配合 Claude Code 等 MCP 客户端使用；通过 `KUAKE_DENY_OPS` / `KUAKE_DENY_PATHS` / `KUAKE_DENY_EXTS` / `KUAKE_MAX_UPLOAD_MB` / `KUAKE_DOWNLOAD_DIR` 等环境变量控制可执行的操作与沙箱（见 [.mcp.json.example](.mcp.json.example)）
+- **大文件下载引擎**（本 fork 重点改进）：
+  - 直链以**桌面客户端身份**申请，真正走会员通道；`__puus` 会话票据自动保活（超过 100 分钟主动续期，取流遇 403 自动换票并重新签发直链）
+  - 体积 ≥16 MiB 的文件默认拆成 **16 条 HTTP Range 连接**并发取流，绕开夸克的单连接限速墙：实测同一文件单连接 0.10 MiB/s，16 连接 16.51 MiB/s。`--parts 1..64` 或 `KUAKE_DOWNLOAD_PARALLEL` 调整连接数，`KUAKE_DOWNLOAD_PART_MB` 调整分片大小（默认 8 MiB）
+  - 数据**就地写入最终目标路径**，不再有"缓存副本 + 完成时复制"这一步，磁盘峰值只有 1 倍文件大小；目录内多文件可用 `--workers 1..16` 并发
+  - **断点续传**：进度位图存放于用户缓存，重跑同一命令只补写缺失分片；已证明下载完整的文件幂等跳过，不重下也不产生备份
+  - **同名文件绝不覆盖**：无法归属到一次已完成下载时，改名为 `原名.kuake-backup-时间戳` 保留后重新下载（备份重名追加 `-1`、`-2`）
+  - 完成前校验字节数：传输被截断会报错并保留现场供续传，不会交付残缺文件；HTTP/2 连接轮换（服务端 GOAWAY）自动重试，不会中断长任务
 
 凭证优先从 `KUAKE_COOKIE` / `KUAKE_PUS+KUAKE_PUUS` / `-cookies` 读取。`config.json` 与 `-c, --config` 已不再支持，旧凭据请改用环境变量或 `.env`。
 
@@ -78,7 +85,36 @@ chmod +x build.sh
 
 **凭证持久化**：设置 Cookie 后可执行 `./kuake auth save` 保存凭证，使用 `./kuake auth status` 查看配置状态、`./kuake auth clear` 清除持久化 Cookie。Linux/macOS 上凭证文件权限为 `0600`，Windows 上使用仅允许当前用户访问的受保护 ACL；命令不会输出 Cookie 值。详情见 [CLI 文档](docs/cli.md#cookie-持久化v160-及以上版本)。
 
-**大文件下载**：目录下载支持并发、当前文件进度与断点续传；数据**就地写入目标路径**，磁盘峰值只有 1 倍文件大小，重复运行同一命令会跳过已下完的完整文件。目标上已存在的同名文件不会被覆盖：状态不明时改名为 `原名.kuake-backup-时间戳` 保留后重新下载。单个大文件（≥16MiB）默认用 16 条 Range 连接分片并发下载，可用 `--parts 1..64` 或 `KUAKE_DOWNLOAD_PARALLEL` 调整；下载直链以桌面客户端身份申请，以启用会员通道。
+### 下载大文件
+
+```bash
+# 单个文件：体积 ≥16 MiB 时自动启用 16 条 Range 连接
+./kuake download "/movie.mkv" ./downloads
+
+# 手动指定连接数（1–64；1 = 关闭分片，走单连接）
+./kuake download "/movie.mkv" ./downloads --parts 32
+
+# 目录递归下载，同时下 4 个文件
+./kuake download "/folder" ./downloads --workers 4
+
+# 递归下载根目录且未指定目标时，默认写入 ./quark-download
+./kuake download "/"
+
+# 管道：先列目录再批量下载
+./kuake list "/videos" --stream | ./kuake download "./downloads"
+```
+
+命令行 `--parts` 优先于环境变量：
+
+```bash
+export KUAKE_DOWNLOAD_PARALLEL=24   # 分片连接数，默认 16
+export KUAKE_DOWNLOAD_PART_MB=16    # 分片大小（MiB，1–512），默认 8；调小可让续传粒度更细
+export KUake_DEBUG=1                # 打印脱敏调试信息（直链身份、分片模式）；Linux 下该变量名大小写敏感
+```
+
+> **连接数不是越多越快**：同一 SVIP 账号实测 16 连接 16.51 MiB/s，32 连接反而降到 8.45 MiB/s——默认值 16 就是按这组数据定的。
+
+中断后**重跑同一条命令即可续传**：只补写缺失的分片，已证明完整的文件直接跳过。目标位置若已有同名文件且无法归属到一次已完成的下载，会被改名为 `原名.kuake-backup-时间戳` 保留，不会被覆盖。
 
 更多参数与凭证回退方式见 [docs/cli.md](docs/cli.md)；从源码运行见下方「参与开发」。
 

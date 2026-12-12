@@ -27,6 +27,13 @@ This project is licensed under **AGPL-3.0**. **Commercial use** (including SaaS 
 - Create and revoke shares, list shares, save others’ shares to your drive
 - JSON output and pipe-friendly mode (e.g. with `jq`); optional **OpenClaw** skill ([openclaw/kuake_skill/](openclaw/kuake_skill/)): install `kuake` from [Releases](https://github.com/M-Ydc/kuake_cli/releases), add it to `PATH`, set `KUAKE_COOKIE` (see [openclaw/kuake_skill/SKILL.md](openclaw/kuake_skill/SKILL.md) and [docs/cli.md](docs/cli.md))
 - **`kuake-mcp` MCP server**: a stdio MCP server exposing the 14 drive operations as MCP tools for clients like Claude Code. An env-driven blacklist (`KUAKE_DENY_OPS` / `KUAKE_DENY_PATHS` / `KUAKE_DENY_EXTS` / `KUAKE_MAX_UPLOAD_MB` / `KUAKE_DOWNLOAD_DIR`) restricts which operations and paths the MCP client can reach (see [.mcp.json.example](.mcp.json.example))
+- **Large-file download engine** (this fork's main improvement):
+  - Download links are requested with the **desktop client identity**, so the member speed channel is actually used. The `__puus` session ticket is kept alive automatically (refreshed after 100 minutes; a 403 mid-transfer re-authenticates and re-signs the link)
+  - Files of 16 MiB and up are fetched over **16 parallel HTTP Range connections** by default, getting around Quark's per-connection bandwidth wall — measured on one file: 0.10 MiB/s single-connection vs 16.51 MiB/s at 16 connections. Tune with `--parts 1..64` or `KUAKE_DOWNLOAD_PARALLEL`, and shard size with `KUAKE_DOWNLOAD_PART_MB` (default 8 MiB)
+  - Bytes are written **in place at the final destination**, so peak disk usage is 1× the file size; several files in a directory can run concurrently with `--workers 1..16`
+  - **Resume**: the part bitmap lives in the user cache, so re-running the same command only fills in the missing parts, and a file already proven complete is skipped — no re-download, no backup copy
+  - **An existing file is never overwritten**: when it cannot be attributed to a finished download it is renamed to `name.kuake-backup-<timestamp>` (`-1`, `-2` on collision) and kept
+  - The byte count is verified before a file is considered done: a truncated transfer fails and preserves state for resume instead of delivering a partial file, and HTTP/2 connection rotation (server `GOAWAY`) is retried automatically so long jobs survive
 
 Credentials are read from `KUAKE_COOKIE`, `KUAKE_PUS+KUAKE_PUUS`, or `-cookies`. `config.json` and the `-c, --config` flag are no longer supported — move old credentials to an environment variable or a `.env` file.
 
@@ -63,8 +70,6 @@ Artifacts are written under `dist/`: CLI as `kuake-{version}-{os}-{arch}` and MC
 
 Download the archive for your OS from this repository's [Releases](https://github.com/M-Ydc/kuake_cli/releases). Exact filenames follow the release page for each version.
 
-Directory downloads support concurrency, per-file progress and resume. Bytes are written **in place at the final destination**, so peak disk usage is only 1× the file size; re-running the same command skips a file already proven complete. An existing file that cannot be attributed to a finished download is never overwritten — it is renamed to `name.kuake-backup-<timestamp>` and kept. Large single files (16MiB and up) are fetched over 16 parallel Range connections by default; tune with `--parts 1..64` or `KUAKE_DOWNLOAD_PARALLEL`. Download links are requested with the desktop client identity so that the member-speed channel is actually used.
-
 ## Quick start
 
 These steps work with every version of this repository:
@@ -79,6 +84,37 @@ These steps work with every version of this repository:
 ```
 
 **Credential persistence:** After setting the Cookie, run `./kuake auth save` to persist it, `./kuake auth status` to inspect its status, or `./kuake auth clear` to remove it. The stored file uses mode `0600` on Linux/macOS and a protected, current-user-only ACL on Windows; these commands do not print Cookie values. See the [CLI documentation](docs/cli.md#cookie-持久化v160-及以上版本).
+
+### Downloading large files
+
+```bash
+# Single file: 16 Range connections kick in automatically at 16 MiB and up
+./kuake download "/movie.mkv" ./downloads
+
+# Set the connection count explicitly (1-64; 1 disables sharding)
+./kuake download "/movie.mkv" ./downloads --parts 32
+
+# Recursive directory download, 4 files at a time
+./kuake download "/folder" ./downloads --workers 4
+
+# Downloading "/" with no destination writes into ./quark-download
+./kuake download "/"
+
+# Pipe mode: list a directory, then download it
+./kuake list "/videos" --stream | ./kuake download "./downloads"
+```
+
+The `--parts` flag wins over the environment:
+
+```bash
+export KUAKE_DOWNLOAD_PARALLEL=24   # range connections, default 16
+export KUAKE_DOWNLOAD_PART_MB=16    # shard size in MiB (1-512), default 8; smaller = finer resume granularity
+export KUake_DEBUG=1                # redacted debug output: link identity, shard mode (case-sensitive on Linux)
+```
+
+> **More connections are not faster**: on the same SVIP account, 16 connections measured 16.51 MiB/s while 32 dropped to 8.45 MiB/s — the default of 16 comes from those numbers.
+
+After an interruption, **just re-run the same command**: only the missing parts are fetched, and a file already proven complete is skipped. A pre-existing file of the same name is never overwritten — it is kept as `name.kuake-backup-<timestamp>`.
 
 See [docs/cli.md](docs/cli.md) for flags and credential fallbacks. For running from source during development, see **Development** below.
 
