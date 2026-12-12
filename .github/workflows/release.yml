@@ -3,6 +3,14 @@
 name: Release
 
 on:
+  # tag 推送触发（账户级 SSH key / 浏览器打 tag 时有效）；
+  # deploy key 推送按 GitHub 安全设计不会触发 workflow，此时用下面的手动入口。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag（须与 cmd/main.go 的 Version 一致）'
+        required: true
+        default: v1.0
   push:
     tags:
       - 'v*'
@@ -28,7 +36,8 @@ jobs:
 
       - name: Verify tag matches cmd/main.go Version
         run: |
-          tag="${GITHUB_REF#refs/tags/}"
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then tag="${GITHUB_REF#refs/tags/}"; fi
           file_version=$(sed -n 's/.*var Version = "\([^"]*\)".*/\1/p' cmd/main.go | head -1)
           echo "tag=$tag  file_version=$file_version"
           if [ "$tag" != "$file_version" ]; then
@@ -44,6 +53,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           body: |
             See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full notes for this version.
