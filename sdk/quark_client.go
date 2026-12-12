@@ -42,6 +42,8 @@ func NewQuarkClient(cookies ...string) *QuarkClient {
 		HttpClient: &http.Client{
 			Timeout: 30 * time.Second, // 普通 API 请求的超时时间，上传请求使用动态超时
 		},
+		// 刚载入的 Cookie 视为新鲜：否则零值时间会让每个新客户端都多打一次刷新请求。
+		puusCheckedAt: time.Now(),
 	}
 	// 解析 cookie
 	client.cookies = client.parseCookie(initialToken)
@@ -150,7 +152,10 @@ func (qc *QuarkClient) switchToNextToken() error {
 			// 找到可用的 token，切换
 			qc.currentTokenIdx = nextIdx
 			qc.accessToken = qc.accessTokens[nextIdx]
-			qc.cookies = qc.parseCookie(qc.accessToken)
+			parsed := qc.parseCookie(qc.accessToken)
+			qc.cookieMutex.Lock()
+			qc.cookies = parsed
+			qc.cookieMutex.Unlock()
 			// 重置认证缓存
 			qc.authCheckValid = false
 			return nil
@@ -227,6 +232,19 @@ func (qc *QuarkClient) checkAuth() error {
 	return nil
 }
 
+// APIError 表示被服务端拒绝的 HTTP 响应。
+//
+// 它保留 HTTP 状态与业务 code，使调用方可以精确匹配错误码（例如下载体积限制 23018），
+// 不再依赖 error.Error() 的字符串包含判断。Error() 输出与重构前的文本完全一致，
+// 因此现有基于文本的判断与测试不受影响。
+type APIError struct {
+	HTTPStatus int
+	Code       int
+	Message    string
+}
+
+func (e *APIError) Error() string { return e.Message }
+
 // makeRequest 发起 HTTP 请求并解析 JSON 响应
 // urlOrEndpoint: 可以是完整 URL（以 http:// 或 https:// 开头）或相对路径 endpoint
 // 如果是完整 URL，直接使用；如果是相对路径，会拼接 baseURL 并添加查询参数 pr=ucpro&fr=pc
@@ -269,12 +287,8 @@ func (qc *QuarkClient) makeRequest(method, urlOrEndpoint string, body io.Reader,
 	}
 
 	// 设置默认 headers（参考浏览器实际请求）
-	// 将 cookie map 转换为字符串格式: "key1=value1; key2=value2"
-	cookieParts := make([]string, 0, len(qc.cookies))
-	for k, v := range qc.cookies {
-		cookieParts = append(cookieParts, fmt.Sprintf("%s=%s", k, v))
-	}
-	req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
+	// Cookie 取加锁快照，避免与 __puus 刷新/分片下载并发读写 map
+	req.Header.Set("Cookie", qc.cookieHeader())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	req.Header.Set("Cache-Control", "no-cache")
@@ -320,6 +334,8 @@ func (qc *QuarkClient) makeRequest(method, urlOrEndpoint string, body io.Reader,
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	// 吸收服务端重新下发的 __puus（会话票据轮换），使长会话不会中途失效
+	qc.mergeResponseCookies(resp)
 
 	// 读取响应体
 	bodyBytes, err := io.ReadAll(resp.Body)
@@ -337,28 +353,35 @@ func (qc *QuarkClient) makeRequest(method, urlOrEndpoint string, body io.Reader,
 	// 检查HTTP状态码，如果>=400表示请求失败
 	// 尝试解析响应体获取具体错误信息
 	if resp.StatusCode >= 400 {
-		// 尝试解析响应体为JSON，提取错误消息
+		var (
+			bizCode    int
+			hasBizCode bool
+			message    string
+		)
 		var errorResp map[string]interface{}
 		if err := json.Unmarshal(bodyBytes, &errorResp); err == nil {
-			// 成功解析JSON，尝试提取message字段
-			if msg, ok := errorResp["message"].(string); ok && msg != "" {
-				return nil, fmt.Errorf("status %d: %s", resp.StatusCode, msg)
-			}
-			// 如果没有message字段，尝试提取errmsg字段
-			if msg, ok := errorResp["errmsg"].(string); ok && msg != "" {
-				return nil, fmt.Errorf("status %d: %s", resp.StatusCode, msg)
-			}
-			// 如果都没有，尝试提取code字段
+			// 业务 code 无论是否用于拼文本都保留下来，供调用方精确匹配（如 23018）
 			if code, ok := errorResp["code"].(float64); ok {
-				return nil, fmt.Errorf("status %d, code %.0f", resp.StatusCode, code)
+				bizCode, hasBizCode = int(code), true
+			}
+			// 优先 message，其次 errmsg，最后 code（与重构前的判断顺序一致）
+			if msg, ok := errorResp["message"].(string); ok && msg != "" {
+				message = fmt.Sprintf("status %d: %s", resp.StatusCode, msg)
+			} else if msg, ok := errorResp["errmsg"].(string); ok && msg != "" {
+				message = fmt.Sprintf("status %d: %s", resp.StatusCode, msg)
+			} else if hasBizCode {
+				message = fmt.Sprintf("status %d, code %d", resp.StatusCode, bizCode)
 			}
 		}
 		// 如果无法解析JSON或没有找到错误消息，返回原始响应体（限制长度）
-		bodyStr := string(bodyBytes)
-		if len(bodyStr) > 500 {
-			bodyStr = bodyStr[:500] + "..."
+		if message == "" {
+			bodyStr := string(bodyBytes)
+			if len(bodyStr) > 500 {
+				bodyStr = bodyStr[:500] + "..."
+			}
+			message = fmt.Sprintf("status %d: %s", resp.StatusCode, bodyStr)
 		}
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, bodyStr)
+		return nil, &APIError{HTTPStatus: resp.StatusCode, Code: bizCode, Message: message}
 	}
 
 	// 解析JSON响应体
@@ -461,12 +484,8 @@ func (qc *QuarkClient) newRequestWithHeaders(method, url string, body io.Reader,
 
 // setDefaultAPIHeaders 设置默认的 API 请求头部
 func (qc *QuarkClient) setDefaultAPIHeaders(req *http.Request) {
-	// 将 cookie map 转换为字符串格式
-	cookieParts := make([]string, 0, len(qc.cookies))
-	for k, v := range qc.cookies {
-		cookieParts = append(cookieParts, fmt.Sprintf("%s=%s", k, v))
-	}
-	req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
+	// Cookie 取加锁快照（与 makeRequest 保持一致）
+	req.Header.Set("Cookie", qc.cookieHeader())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	req.Header.Set("Cache-Control", "no-cache")

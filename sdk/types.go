@@ -33,6 +33,10 @@ type QuarkClient struct {
 	failedTokensMutex sync.RWMutex  // 失败 token 记录的锁
 	activeUploads     atomic.Int32  // 上传进行期间 >0：禁止自动切换 token（避免与并行分片并发读写 cookies）
 	Debug             bool          // 调试开关，控制是否输出调试信息
+	cookieMutex       sync.RWMutex  // 保护 cookies 字典：__puus 刷新与分片下载会并发读写
+	puusCheckedAt     time.Time     // 上次校验/刷新 __puus 的时间（该票据有效期约 3 小时）
+	puusMutex         sync.Mutex    // 串行化 __puus 刷新，避免多个分片 worker 同时刷新
+	warnedMissingPuus atomic.Bool   // 缺 __puus 的警告只发一次，避免目录下载刷屏
 }
 
 // QuarkFileInfo 夸克网盘文件信息

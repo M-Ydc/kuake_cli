@@ -3,6 +3,7 @@ package sdk
 import (
 	"fmt"
 	"net/url"
+	"os"
 )
 
 // GetUserInfo 获取用户信息（含容量）
@@ -61,7 +62,14 @@ func (qc *QuarkClient) GetUserInfo() (*StandardResponse, error) {
 
 	// 额外请求 member API 补全容量和会员信息
 	memberData, memberErr := qc.getMemberInfo()
-	if memberErr == nil && memberData != nil {
+	if memberErr != nil {
+		// 会员信息查不到时，用户看到的就是「自己是 SVIP 却查不到会员状态」，
+		// 而下载也会一路按受限身份执行。静默失败会让这类问题完全无法排查。
+		data["member_lookup_error"] = memberErr.Error()
+		if qc.Debug {
+			fmt.Fprintf(os.Stderr, "[调试] 会员/容量信息查询失败，返回结果将缺少 member_type: %v\n", memberErr)
+		}
+	} else if memberData != nil {
 		// 将容量和会员字段合并到 data 中
 		if v, ok := memberData["use_capacity"]; ok {
 			data["use_capacity"] = v
@@ -110,10 +118,10 @@ func (qc *QuarkClient) getMemberInfo() (map[string]interface{}, error) {
 		return nil, fmt.Errorf("member request failed: %w", err)
 	}
 
-	// 检查响应状态
-	respCode, _ := jsonResp["code"].(float64)
+	// 检查响应状态：部分接口以字符串回传 code，必须宽松解析，否则正常的会员信息会被误判为失败
+	respCode := jsonInt64(jsonResp["code"])
 	if respCode != 0 {
-		return nil, fmt.Errorf("member API error: code=%.0f", respCode)
+		return nil, fmt.Errorf("member API error: code=%d", respCode)
 	}
 
 	data, ok := jsonResp["data"].(map[string]interface{})

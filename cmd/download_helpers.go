@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -82,25 +83,40 @@ func resolveDirectoryDownloadPath(destPath, remoteName string) (string, error) {
 	return filepath.Clean(destPath), nil
 }
 
-func parseDownloadArgs(args []string) ([]string, int, error) {
+// parseDownloadArgs 解析 download 子命令的位置参数与两个并发开关。
+//
+// --workers 控制目录内「同时下载几个文件」；--parts 控制「单个大文件用几条 Range
+// 连接分片并发」。parts 返回 "" 表示未显式指定，由调用方回落到环境变量
+// KUAKE_DOWNLOAD_PARALLEL，再回落到 SDK 默认值。
+func parseDownloadArgs(args []string) ([]string, int, string, error) {
 	workers := defaultDownloadWorkers
 	positional := make([]string, 0, len(args))
+	parts := ""
 	for i := 0; i < len(args); i++ {
-		if args[i] != "--workers" {
-			positional = append(positional, args[i])
+		flag := args[i]
+		if flag != "--workers" && flag != "--parts" {
+			positional = append(positional, flag)
 			continue
 		}
 		if i+1 >= len(args) {
-			return nil, 0, fmt.Errorf("--workers requires a value")
+			return nil, 0, "", fmt.Errorf("%s requires a value", flag)
 		}
 		i++
-		var parsed int
-		if _, err := fmt.Sscanf(args[i], "%d", &parsed); err != nil || parsed < 1 || parsed > 16 {
-			return nil, 0, fmt.Errorf("--workers must be an integer between 1 and 16")
+		limit := 16
+		if flag == "--parts" {
+			limit = sdk.DownloadParallelEnvMax
 		}
-		workers = parsed
+		var parsed int
+		if _, err := fmt.Sscanf(args[i], "%d", &parsed); err != nil || parsed < 1 || parsed > limit {
+			return nil, 0, "", fmt.Errorf("%s must be an integer between 1 and %d", flag, limit)
+		}
+		if flag == "--workers" {
+			workers = parsed
+		} else {
+			parts = strconv.Itoa(parsed)
+		}
 	}
-	return positional, workers, nil
+	return positional, workers, parts, nil
 }
 
 func resolveLocalDownloadPath(localRoot, relative string) (string, error) {

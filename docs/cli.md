@@ -80,7 +80,9 @@ v1.6.0 及以上 CLI 的凭证优先级：`KUAKE_COOKIE` > `KUAKE_PUS+KUAKE_PUUS
 | `-cookies` / `--cookies` | `kuake`（cmd） | 同上 | 当 `KUAKE_COOKIE` 为空时使用；仍会通过 CLI 做与 env 相同的规范化（`__pus=`、分号） |
 | `KUAKE_CONFIG_DIR` | v1.6.0 及以上 `kuake`（cmd） | 持久化凭证目录 | v1.5.0 正式发布版不支持；未设置时使用系统用户配置目录下的 `kuake`；仅 CLI 读取 |
 | `KUAKE_UPLOAD_PARALLEL` | `kuake`（cmd，`upload`）与 SDK（`UploadFile`） | 上传并行 worker 数 1–16 | CLI：未传 `--max_upload_parallel` 时从本变量读取并 `Setenv`；**SDK：上传时若本变量合法则覆盖服务端 `part_thread`**，且不超过分片总数与 16；**命令行 flag 优先于**仅由 shell `export` 的值 |
-| `KUake_DEBUG` | SDK（`QuarkClient`） | 调试输出 | 设为 `1` 开启；变量名大小写以代码为准 |
+| `KUAKE_DOWNLOAD_PARALLEL` | `kuake`（cmd，`download`）与 SDK（`DownloadFile`） | 单个大文件的 Range 分片并发连接数 1–64 | 未传 `--parts` 时从本变量读取；**命令行 flag 优先**；默认 16，设为 `1` 关闭分片；仅对体积 ≥ 16MiB 的文件生效，服务端忽略 Range 时自动退回单连接 |
+| `KUAKE_DOWNLOAD_PART_MB` | SDK（`DownloadFile`） | 单个分片大小（MiB）1–512 | 默认 8；调小可让中断续传粒度更细 |
+| `KUake_DEBUG` | SDK（`QuarkClient`） | 调试输出 | 设为 `1` 开启；变量名大小写以代码为准。下载时会打印直链身份（会员通道/网页档）、体积与分片并发数 |
 | `E2E_REGRESSION` / `INTEGRATION_TEST` | `go test ./sdk` | 启用端到端回归 `TestE2E_Regression_CoreFlow` | 置 `1` 后须提供 **`KUAKE_COOKIE` 或 `KUAKE_PUS`+`KUAKE_PUUS`**；测试会尝试加载 cwd 下的 `.env`；非 `kuake` 二进制行为 |
 
 #### `kuake-mcp` 专用变量
@@ -105,7 +107,7 @@ v1.6.0 及以上 CLI 的凭证优先级：`KUAKE_COOKIE` > `KUAKE_PUS+KUAKE_PUUS
 | `user` | 获取用户信息 | `kuake user` |
 | `list [path] [--stream]` | 列出目录内容（默认: "/"），使用 `--stream` 输出流式 JSON 用于管道模式 | `kuake list "/"` 或 `kuake list "/" --stream` |
 | `info <path>` | 获取文件/文件夹信息（支持管道模式） | `kuake info "/file.txt"` |
-| `download <path> [dest] [--workers N]` | 下载文件或递归下载目录；目录下载支持并发与进度（支持管道模式） | `kuake download "/folder" ./local --workers 4` |
+| `download <path> [dest] [--workers N] [--parts N]` | 下载文件或递归下载目录；`--workers` 为目录内并发文件数，`--parts` 为单个大文件的 Range 分片连接数（支持管道模式） | `kuake download "/folder" ./local --workers 4`、`kuake download "/movie.mkv" ./local --parts 32` |
 | `upload <file> <dest> [--max_upload_parallel N]` | 上传文件（上传进度输出到 stderr，支持并行上传） | `kuake upload "file.txt" "/file.txt"` 或 `kuake upload "file.txt" "/file.txt" --max_upload_parallel 4` |
 | `create <name> <pdir>` | 创建文件夹（pdir 为父目录路径，根目录使用 "/"） | `kuake create "test_folder" "/"` |
 | `move <src> <dest>` | 移动文件/文件夹 | `kuake move "/file.txt" "/folder/"` |
@@ -123,7 +125,14 @@ v1.6.0 及以上 CLI 的凭证优先级：`KUAKE_COOKIE` > `KUAKE_PUS+KUAKE_PUUS
 - 根目录使用 `"/"` 表示
 - 下载单文件时，`dest` 不带扩展名会自动创建/复用为目录；带扩展名时作为目标文件名
 - 下载远程目录时，`dest` 始终作为目录，即使目录名带扩展名；默认并发数为 4，可用 `--workers 1..16` 调整
-- 断点数据保存在系统用户缓存目录的 `kuake/downloads` 下，按远程文件 ID 与本地绝对路径隔离；再次执行相同命令会通过 HTTP Range 续传，不会占用正常的 `.part` 文件名。旧版 `.part` 与未完整最终文件不再自动作为断点使用，会保留并重新下载。完成时先复制到目标目录的临时文件再替换目标，因此需要额外磁盘空间。
+- 单个大文件（≥ 16MiB）默认用 **16 条 Range 连接分片并发**下载，可用 `--parts 1..64` 调整；夸克对单条连接有带宽墙，会员也是如此，只有多连接叠加才能吃满带宽。服务端忽略 Range 时自动退回单连接，行为与旧版一致
+- 下载直链默认以**桌面客户端身份**（`quark-cloud-drive/...`）申请：夸克按请求的客户端标识分配下载通道，旧的网页 UA 只会拿到限速直链。若该身份被拒会自动回退网页身份
+- `__puus` 是会话与会员身份票据（有效期约 3 小时）。下载前若发现票据过期会主动续期；取流返回 403 时会自动换票据并重新签发直链重试一次。Cookie 中完全缺少 `__puus` 时会打印警告（此时无法确认会员身份，必然被限速）
+- **数据就地写入最终目标路径**，不再先进缓存目录、完成后也不再复制一次，因此磁盘峰值只有 1 倍文件大小。系统用户缓存的 `kuake/downloads` 下仅保存元数据（`identity.json` 与分片位图 `parts.json`），按远程文件 ID 与本地绝对路径隔离
+- 目标路径上已存在同名文件时：体积与远端一致则**幂等跳过**（既不重下也不产生备份）；体积不同则把已有文件改名为 `原名.kuake-backup-时间戳` **保留**后再下载——绝不覆盖、绝不删除用户数据（同名备份冲突时追加 `-1`、`-2`）。目标是目录等非常规对象时直接报错
+- 断点续传：中断后保留目标文件与位图，再次执行同一命令只补写缺失部分（分片模式按位图跳过已完成分片，单连接模式从已写字节续传）。远端体积变化、分片大小调整或数据文件被删除时，旧进度自动作废并重下
+- 就地写没有「复制失败则旧文件完好」这道保险，因此完成前会校验字节数：传输被截断会报错并保留现场供重试，不会把残缺文件当作成品
+- 旧版本留在缓存目录里的 `data.part` 已不再使用，也不会自动迁移；如需回收空间可自行删除 `kuake/downloads`
 - 交互终端中的目录下载进度会原地刷新；重定向日志时每 5 秒输出一次整体进度，避免刷屏
 - `days` 参数：`0`=永久，`1`=1天，`7`=7天，`30`=30天
 - `passcode` 参数：`"true"`=需要提取码，`"false"`=不需要提取码

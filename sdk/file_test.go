@@ -1085,23 +1085,71 @@ func TestGetDownloadURL_InvalidFid_ReturnsValidationError(t *testing.T) {
 	}
 }
 
-func TestGetDownloadURL_RetriesLargeFileAsDesktopClient(t *testing.T) {
-	requests := 0
+// 下载直链必须以桌面客户端身份申请：夸克按请求的客户端标识分配下载通道，
+// 网页 UA 只会拿到网页端限速直链，这正是会员带宽吃不到的根因。
+func TestGetDownloadURL_PrefersDesktopClientIdentity(t *testing.T) {
+	var requests int
+	var sawSys, sawVe, sawUA string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		sawSys = r.URL.Query().Get("sys")
+		sawVe = r.URL.Query().Get("ve")
+		sawUA = r.UserAgent()
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"code": 0, "status": 200,
+			"data": []map[string]interface{}{{"download_url": "https://download.example/file", "size": 2048}},
+		})
+	}))
+	defer server.Close()
+
+	qc := NewQuarkClient("__pus=test; __puus=test")
+	qc.SetBaseURL(server.URL)
+	qc.authCheckValid = true
+	qc.lastAuthCheck = time.Now()
+
+	link, err := qc.getDownloadLink("aea936a39e444e30956165f496c19f16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 1 {
+		t.Fatalf("got %d requests, want 1: 客户端身份应为首选而非兜底", requests)
+	}
+	if sawSys != "win32" || sawVe != quarkClientVersion {
+		t.Errorf("客户端标识参数缺失: sys=%q ve=%q", sawSys, sawVe)
+	}
+	if !strings.Contains(sawUA, "quark-cloud-drive") {
+		t.Errorf("首选 UA 应为桌面客户端: %s", sawUA)
+	}
+	// 直链必须携带签发时的身份，供取流复用
+	if link.UserAgent != quarkClientUA {
+		t.Errorf("link.UserAgent 未绑定客户端身份")
+	}
+	if link.Cookie == "" {
+		t.Errorf("link.Cookie 为空，取流将无法与签名保持一致")
+	}
+	if link.Size != 2048 {
+		t.Errorf("link.Size = %d, want 2048", link.Size)
+	}
+}
+
+// 客户端身份被服务端拒绝时退回网页身份，保持对旧行为可用。
+func TestGetDownloadURL_FallsBackToWebIdentity(t *testing.T) {
+	var requests int
+	var secondUA, secondSys string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		if requests == 1 {
+			if !strings.Contains(r.UserAgent(), "quark-cloud-drive") {
+				t.Errorf("first request should use client identity, got %q", r.UserAgent())
+			}
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 23018, "message": "download file size limit",
 			})
 			return
 		}
-		if r.URL.Query().Get("sys") != "win32" || r.URL.Query().Get("ve") != "2.5.56" {
-			t.Errorf("desktop query parameters missing: %s", r.URL.RawQuery)
-		}
-		if !strings.Contains(r.UserAgent(), "quark-cloud-drive/2.5.56") {
-			t.Errorf("desktop user agent missing: %s", r.UserAgent())
-		}
+		secondUA = r.UserAgent()
+		secondSys = r.URL.Query().Get("sys")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"code": 0, "status": 200,
 			"data": []map[string]string{{"download_url": "https://download.example/file"}},
@@ -1113,15 +1161,78 @@ func TestGetDownloadURL_RetriesLargeFileAsDesktopClient(t *testing.T) {
 	qc.SetBaseURL(server.URL)
 	qc.authCheckValid = true
 	qc.lastAuthCheck = time.Now()
-	url, err := qc.GetDownloadURL("aea936a39e444e30956165f496c19f16")
+
+	got, err := qc.GetDownloadURL("aea936a39e444e30956165f496c19f16")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if url != "https://download.example/file" {
-		t.Fatalf("got %q", url)
-	}
 	if requests != 2 {
 		t.Fatalf("got %d requests, want 2", requests)
+	}
+	if strings.Contains(secondUA, "quark-cloud-drive") {
+		t.Errorf("降级请求不应继续伪装客户端: %s", secondUA)
+	}
+	if secondSys != "" {
+		t.Errorf("降级请求不应携带 sys 参数: %s", secondSys)
+	}
+	if got != "https://download.example/file" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// 取流请求必须带上与直链签发时一致的 UA 与 Cookie，否则上游判定签名无效或降级限速。
+func TestDownloadFileUsesLinkIdentity(t *testing.T) {
+	isolateDownloadCache(t)
+	content := []byte("identity bound stream payload")
+	var sawUA, sawCookie string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case FILE_DOWNLOAD:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"code": 0, "status": 200,
+				"data": []map[string]string{{"download_url": server.URL + "/blob"}},
+			})
+		case "/blob":
+			sawUA = r.UserAgent()
+			sawCookie = r.Header.Get("Cookie")
+			_, _ = w.Write(content)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	qc := NewQuarkClient("__pus=pusvalue; __puus=puusvalue")
+	qc.SetBaseURL(server.URL)
+	qc.authCheckValid = true
+	qc.lastAuthCheck = time.Now()
+	destination := filepath.Join(t.TempDir(), "result.bin")
+	if err := qc.DownloadFile("aea936a39e444e30956165f496c19f16", destination, "result.bin", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sawUA, "quark-cloud-drive") {
+		t.Errorf("取流未复用客户端身份: %s", sawUA)
+	}
+	for _, want := range []string{"__pus=pusvalue", "__puus=puusvalue"} {
+		if !strings.Contains(sawCookie, want) {
+			t.Errorf("取流 Cookie 缺少 %s: %q", want, sawCookie)
+		}
+	}
+}
+
+// 夸克不同接口对体积字段有时回传数字、有时回传字符串。
+func TestJsonInt64(t *testing.T) {
+	if got := jsonInt64(float64(2048)); got != 2048 {
+		t.Errorf("float64 => %d", got)
+	}
+	if got := jsonInt64("4096"); got != 4096 {
+		t.Errorf("string => %d", got)
+	}
+	for _, value := range []interface{}{nil, "", "abc", true} {
+		if got := jsonInt64(value); got != 0 {
+			t.Errorf("%#v => %d, want 0", value, got)
+		}
 	}
 }
 
@@ -1135,7 +1246,7 @@ func TestDownloadFileResumesPartialDownload(t *testing.T) {
 		case FILE_DOWNLOAD:
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0, "status": 200,
-				"data": []map[string]string{{"download_url": server.URL + "/blob"}},
+				"data": []map[string]interface{}{{"download_url": server.URL + "/blob", "size": len(content)}},
 			})
 		case "/blob":
 			rangeSeen = r.Header.Get("Range")
@@ -1151,20 +1262,11 @@ func TestDownloadFileResumesPartialDownload(t *testing.T) {
 	}))
 	defer server.Close()
 
-	qc := NewQuarkClient("__pus=test; __puus=test")
-	qc.SetBaseURL(server.URL)
-	qc.authCheckValid = true
-	qc.lastAuthCheck = time.Now()
+	qc := quarkClientFor(t, server)
 	destination := filepath.Join(t.TempDir(), "result.bin")
-	partialPath, err := prepareDownloadPartial("aea936a39e444e30956165f496c19f16", destination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(partialPath, content[:6], 0o600); err != nil {
-		t.Fatal(err)
-	}
+	seedInplacePrefixState(t, "aea936a39e444e30956165f496c19f16", destination, content[:6], int64(len(content)))
 	var firstProgress int64 = -1
-	err = qc.DownloadFile("aea936a39e444e30956165f496c19f16", destination, "result.bin", func(progress *DownloadProgress) {
+	err := qc.DownloadFile("aea936a39e444e30956165f496c19f16", destination, "result.bin", func(progress *DownloadProgress) {
 		if firstProgress == -1 {
 			firstProgress = progress.Downloaded
 		}
@@ -1182,9 +1284,7 @@ func TestDownloadFileResumesPartialDownload(t *testing.T) {
 	if string(got) != string(content) {
 		t.Fatalf("downloaded content = %q", got)
 	}
-	if _, err := os.Stat(partialPath); !os.IsNotExist(err) {
-		t.Fatalf("partial file still exists: %v", err)
-	}
+	assertCompletedMarker(t, stateDirFor(t, "aea936a39e444e30956165f496c19f16", destination))
 }
 
 func TestDownloadFileRestartsWhenContentRangeDoesNotMatchPartialFile(t *testing.T) {
@@ -1198,7 +1298,7 @@ func TestDownloadFileRestartsWhenContentRangeDoesNotMatchPartialFile(t *testing.
 		case FILE_DOWNLOAD:
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0, "status": 200,
-				"data": []map[string]string{{"download_url": server.URL + "/blob"}},
+				"data": []map[string]interface{}{{"download_url": server.URL + "/blob", "size": len(content)}},
 			})
 		case "/blob":
 			blobRequests++
@@ -1217,18 +1317,10 @@ func TestDownloadFileRestartsWhenContentRangeDoesNotMatchPartialFile(t *testing.
 	}))
 	defer server.Close()
 
-	qc := NewQuarkClient("__pus=test; __puus=test")
-	qc.SetBaseURL(server.URL)
-	qc.authCheckValid = true
-	qc.lastAuthCheck = time.Now()
+	qc := quarkClientFor(t, server)
 	destination := filepath.Join(t.TempDir(), "result.bin")
-	partialPath, err := prepareDownloadPartial("aea936a39e444e30956165f496c19f16", destination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(partialPath, []byte("wrong!"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// 我们自己上次写坏的前缀：长度对不上远端声明的起点，必须清空就地重来
+	seedInplacePrefixState(t, "aea936a39e444e30956165f496c19f16", destination, []byte("wrong!"), int64(len(content)))
 	if err := qc.DownloadFile("aea936a39e444e30956165f496c19f16", destination, "result.bin", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -1245,9 +1337,7 @@ func TestDownloadFileRestartsWhenContentRangeDoesNotMatchPartialFile(t *testing.
 	if string(got) != string(content) {
 		t.Fatalf("downloaded content = %q, want %q", got, content)
 	}
-	if _, err := os.Stat(partialPath); !os.IsNotExist(err) {
-		t.Fatalf("partial file still exists: %v", err)
-	}
+	assertCompletedMarker(t, stateDirFor(t, "aea936a39e444e30956165f496c19f16", destination))
 }
 
 func TestDownloadFile_InvalidFid_ReturnsValidationError(t *testing.T) {

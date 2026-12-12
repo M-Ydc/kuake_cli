@@ -63,7 +63,7 @@ Artifacts are written under `dist/`: CLI as `kuake-{version}-{os}-{arch}` and MC
 
 Download the archive for your OS from [Releases](https://github.com/zhangjingwei/kuake_cli/releases). Exact filenames follow the release page for each version.
 
-Directory downloads support concurrent transfers and resume from identity-checked state in the system user cache (`kuake/downloads`), not sibling `.part` files. Existing `.part` files are left untouched; old unverified partial files are downloaded again. Final installation uses a temporary copy in the destination directory, so additional disk space is required.
+Directory downloads support concurrency, per-file progress and resume. Bytes are written **in place at the final destination**, so peak disk usage is only 1× the file size; re-running the same command skips a file whose size already matches. An existing file of a different size is never overwritten — it is renamed to `name.kuake-backup-<timestamp>` and kept. Large single files (16MiB and up) are fetched over 16 parallel Range connections by default; tune with `--parts 1..64` or `KUAKE_DOWNLOAD_PARALLEL`. Download links are requested with the desktop client identity so that the member-speed channel is actually used.
 
 ## Quick start
 

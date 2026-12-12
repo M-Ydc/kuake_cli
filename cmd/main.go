@@ -20,7 +20,7 @@ const (
 )
 
 // Version 版本号，与编译产物名称一致
-var Version = "v1.6.0"
+var Version = "v1.0"
 
 type CLIResult struct {
 	Success bool                   `json:"success"`
@@ -227,8 +227,10 @@ Commands:
   list [path] [--stream]     List directory (default: "/")
                               Use --stream to output one JSON per line for pipeline mode
   info <path>                 Get file/folder info (supports pipe mode)
-  download <path> [dest] [--workers N]
-                              Download a file or directory (directory default workers: 4)
+  download <path> [dest] [--workers N] [--parts N]
+                              Download a file or directory. --workers is concurrent files
+                              within a directory (default 4); --parts is Range connections
+                              per large file (1-64, default 16, applies from 16MiB)
   upload <file> <dest> [--max_upload_parallel N]
                               Upload file (all parameters must be quoted)
   create <name> <pdir>        Create folder (use "/" for root)
@@ -260,6 +262,7 @@ Examples:
   kuake download "/file.txt" .
   kuake download "/file.txt" ./local.zip
   kuake download "/folder" ./downloads --workers 4
+  kuake download "/movie.mkv" ./downloads --parts 32
   kuake upload "file.txt" "/folder/file.txt"
   kuake upload "file.txt" "/folder/file.txt" --max_upload_parallel 4
   kuake create "folder" "/"
@@ -300,6 +303,9 @@ Notes:
   - A remote directory always forces dest to be treated as a directory
   - Upload parallel: --max_upload_parallel overrides KUAKE_UPLOAD_PARALLEL when both apply; if only
     env is set (1-16) it is used when the flag is omitted (default 4)
+  - Download parallel: --parts overrides KUAKE_DOWNLOAD_PARALLEL when both apply (1-64, default 16).
+    Files of 16MiB or more are fetched over multiple Range connections to beat the per-connection
+    bandwidth cap; smaller files, or endpoints that ignore Range, fall back to one stream
   - Results output as JSON to stdout
   - Exit code: 0=success, 1=failure
   - If KUAKE_COOKIE is set (non-empty after trim), it wins over -cookies
@@ -1064,11 +1070,16 @@ func handleShareCreate(client *sdk.QuarkClient, args []string) *CLIResult {
 // handleDownload 处理下载命令：download <path> [dest]
 // 若提供 dest则下载到本地文件并输出进度；否则仅返回下载链接 JSON
 func handleDownload(client *sdk.QuarkClient, args []string) *CLIResult {
-	parsedArgs, workers, parseErr := parseDownloadArgs(args)
+	parsedArgs, workers, parts, parseErr := parseDownloadArgs(args)
 	if parseErr != nil {
 		return &CLIResult{Success: false, Code: "INVALID_ARGS", Message: parseErr.Error()}
 	}
 	args = parsedArgs
+	// --parts 控制单个大文件的 Range 分片并发连接数。与 upload 侧同构：CLI 解析后写回
+	// 进程环境，供 SDK 在下载每个文件时读取。
+	if v := resolveDownloadParallelForProcess(parts); v != "" {
+		_ = os.Setenv("KUAKE_DOWNLOAD_PARALLEL", v)
+	}
 	// 检查是否有 stdin 输入（管道模式）
 	destPath := ""
 	if len(args) >= 1 {

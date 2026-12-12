@@ -77,15 +77,29 @@ func TestResolveDirectoryDownloadPathUsesRemoteNameByDefault(t *testing.T) {
 }
 
 func TestParseDownloadArgs(t *testing.T) {
-	args, workers, err := parseDownloadArgs([]string{"/remote", "./local", "--workers", "8"})
+	args, workers, parts, err := parseDownloadArgs([]string{"/remote", "./local", "--workers", "8", "--parts", "32"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if workers != 8 || len(args) != 2 || args[0] != "/remote" || args[1] != "./local" {
-		t.Fatalf("unexpected parse result: args=%v workers=%d", args, workers)
+	if workers != 8 || parts != "32" || len(args) != 2 || args[0] != "/remote" || args[1] != "./local" {
+		t.Fatalf("unexpected parse result: args=%v workers=%d parts=%q", args, workers, parts)
 	}
-	if _, _, err := parseDownloadArgs([]string{"/remote", "--workers", "17"}); err == nil {
+	// 未指定 --parts 时返回空串，由 KUAKE_DOWNLOAD_PARALLEL 或 SDK 默认值决定
+	if _, _, defaultParts, defaultErr := parseDownloadArgs([]string{"/remote", "./local"}); defaultErr != nil || defaultParts != "" {
+		t.Fatalf("default parts=%q err=%v", defaultParts, defaultErr)
+	}
+	if _, _, _, err := parseDownloadArgs([]string{"/remote", "--workers", "17"}); err == nil {
 		t.Fatal("expected invalid workers error")
+	}
+	if _, _, _, err := parseDownloadArgs([]string{"/remote", "--parts", "0"}); err == nil {
+		t.Fatal("expected invalid parts error")
+	}
+	if _, _, _, err := parseDownloadArgs([]string{"/remote", "--parts"}); err == nil {
+		t.Fatal("expected missing parts value error")
+	}
+	// 上限取自 sdk.DownloadParallelEnvMax（64），远超该值的必须被拒绝
+	if _, _, _, err := parseDownloadArgs([]string{"/remote", "--parts", "1000"}); err == nil {
+		t.Fatal("expected parts over-limit error")
 	}
 }
 

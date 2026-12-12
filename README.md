@@ -84,7 +84,7 @@ chmod +x build.sh
 
 **v1.6.0 及以上版本**：设置 Cookie 后可执行 `./kuake auth save` 保存凭证，使用 `./kuake auth status` 查看配置状态、`./kuake auth clear` 清除持久化 Cookie。Linux/macOS 上凭证文件权限为 `0600`，Windows 上使用仅允许当前用户访问的受保护 ACL；命令不会输出 Cookie 值。使用前可运行 `./kuake --help`，确认命令列表包含 `auth <save|status|clear>`。详情见 [CLI 文档](docs/cli.md#cookie-持久化v160-及以上版本)。
 
-目录下载支持并发、当前文件进度和独立缓存断点续传；重复运行同一命令会跳过大小一致的完整文件，并继续未完成文件。
+目录下载支持并发、当前文件进度与断点续传；数据**就地写入目标路径**，磁盘峰值只有 1 倍文件大小，重复运行同一命令会跳过大小一致的完整文件。目标上已存在的同名文件不会被覆盖：体积不同则改名为 `原名.kuake-backup-时间戳` 保留。单个大文件（≥16MiB）默认用 16 条 Range 连接分片并发下载，可用 `--parts 1..64` 或 `KUAKE_DOWNLOAD_PARALLEL` 调整；下载直链以桌面客户端身份申请，以启用会员通道。
 
 更多参数与凭证回退方式见 [docs/cli.md](docs/cli.md)；从源码运行见下方「参与开发」。
 

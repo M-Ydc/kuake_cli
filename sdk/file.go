@@ -44,6 +44,11 @@ func isRetryableError(err error) bool {
 		"broken pipe",
 		"i/o timeout",
 		"TLS handshake timeout",
+		// HTTP/2 连接轮换：服务端到达流数上限或空闲回收时发 GOAWAY，
+		// Transport 会自动另起连接，重试即可恢复，绝不能当作致命错误。
+		"GOAWAY",
+		"server closed",
+		"http2: client connection lost",
 	}
 	for _, pattern := range retryablePatterns {
 		if strings.Contains(errStr, pattern) {
@@ -2790,77 +2795,169 @@ func (b *OSSCommitHeaderBuilder) BuildHeaders(req *http.Request, qc *QuarkClient
 	return nil
 }
 
+// downloadLink 是一条可用的下载直链及其绑定身份。
+//
+// 夸克下载直链的签名基于「申请时携带的 Cookie 与客户端标识」生成，取流请求必须复用
+// 同一身份，否则上游会判定签名无效（403）或降级限速。重构前申请用 Chrome UA、取流用
+// 另一个 Chrome UA，身份既不是客户端也不一致，因此会员带宽完全吃不到。
+type downloadLink struct {
+	URL       string
+	Size      int64  // 文件体积，来自下载接口；未知时为 0
+	UserAgent string // 申请该直链所使用的 UA，取流必须一致
+	Cookie    string // 申请该直链所使用的 Cookie 快照，取流必须一致
+}
+
 // GetDownloadURL 获取文件的下载链接（支持同步与异步，大文件为异步任务会轮询直到拿到 URL）
 // fid: 文件ID
 // 返回: 下载链接URL
 func (qc *QuarkClient) GetDownloadURL(fid string) (string, error) {
-	if err := validation.ValidFID().Validate(strings.TrimSpace(fid)); err != nil {
+	link, err := qc.getDownloadLink(fid)
+	if err != nil {
 		return "", err
 	}
+	return link.URL, nil
+}
+
+// getDownloadLink 申请下载直链，优先使用桌面客户端身份以获得客户端通道（会员带宽所在通道），
+// 被拒时才退回网页身份，保持对旧行为的兼容。
+func (qc *QuarkClient) getDownloadLink(fid string) (*downloadLink, error) {
+	if err := validation.ValidFID().Validate(strings.TrimSpace(fid)); err != nil {
+		return nil, err
+	}
+	// 先保证会话票据新鲜：长任务里 __puus 过期会让刚申请到的直链立刻失效
+	qc.ensureFreshPuus()
+
+	link, clientErr := qc.requestDownloadLink(fid, true)
+	if clientErr == nil {
+		qc.debugLogDownloadLink(link, true)
+		return link, nil
+	}
+	webLink, webErr := qc.requestDownloadLink(fid, false)
+	if webErr != nil {
+		return nil, fmt.Errorf("download request failed: %w (client identity: %v)", webErr, clientErr)
+	}
+	qc.debugLogDownloadLink(webLink, false)
+	return webLink, nil
+}
+
+// debugLogDownloadLink 输出直链所走的身份档与体积。
+// 这是判断「会员通道有没有生效」最直接的观测点：身份决定通道，体积决定是否分片。
+func (qc *QuarkClient) debugLogDownloadLink(link *downloadLink, clientIdentity bool) {
+	if !qc.Debug {
+		return
+	}
+	identity := "网页身份(限速档)"
+	if clientIdentity {
+		identity = "桌面客户端身份(会员通道)"
+	}
+	host := ""
+	if parsed, err := url.Parse(link.URL); err == nil {
+		host = parsed.Host
+	}
+	fmt.Fprintf(os.Stderr, "[调试][download] 直链身份=%s size=%d host=%s\n", identity, link.Size, host)
+	// 措辞必须与实际传输策略一致，否则会把「已关闭并发」误读成「并发已生效」
+	switch {
+	case link.Size < MinParallelDownloadSize:
+		fmt.Fprintf(os.Stderr, "[调试][download] 体积未达分片阈值(%d)，使用单连接\n", MinParallelDownloadSize)
+	case downloadParallel() <= 1:
+		fmt.Fprintf(os.Stderr, "[调试][download] 分片并发已关闭(connections=1)，使用单连接\n")
+	default:
+		fmt.Fprintf(os.Stderr, "[调试][download] 满足分片条件: connections=%d part_size=%d\n", downloadParallel(), downloadPartSize())
+	}
+}
+
+// requestDownloadLink 以指定身份档申请一次下载直链。
+// clientIdentity 为 true 时携带桌面客户端 UA 与 sys/ve 参数。
+func (qc *QuarkClient) requestDownloadLink(fid string, clientIdentity bool) (*downloadLink, error) {
 	data := map[string]interface{}{
 		"fids": []string{fid},
 	}
 	jsonData, err := json.Marshal(data)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal download request: %w", err)
+		return nil, fmt.Errorf("failed to marshal download request: %w", err)
 	}
-	respMap, err := qc.makeRequest("POST", FILE_DOWNLOAD, bytes.NewBuffer(jsonData), nil)
+
+	endpoint := FILE_DOWNLOAD
+	headers := map[string]string{}
+	usedUA := ""
+	if clientIdentity {
+		// 相对路径会由 makeRequest 补上 pr=ucpro&fr=pc，此处追加客户端标识参数
+		endpoint = FILE_DOWNLOAD + "?sys=win32&ve=" + quarkClientVersion
+		headers["User-Agent"] = quarkClientUA
+		usedUA = quarkClientUA
+	}
+	// Cookie 显式快照传入（覆盖 makeRequest 的默认头），确保直链签名与取流头使用的是同一份值
+	cookieSnapshot := qc.cookieHeader()
+	headers["Cookie"] = cookieSnapshot
+
+	respMap, err := qc.makeRequest("POST", endpoint, bytes.NewBuffer(jsonData), headers)
 	if err != nil {
-		errStr := err.Error()
-		if strings.Contains(errStr, "23018") || strings.Contains(errStr, "download file size limit") {
-			// 网页请求对大文件返回 23018。使用桌面客户端标识重试同一接口，
-			// 服务端会返回可供客户端使用的下载链接。
-			desktopEndpoint := FILE_DOWNLOAD + "?sys=win32&ve=2.5.56&ut=&guid="
-			desktopHeaders := map[string]string{
-				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch",
-			}
-			respMap, err = qc.makeRequest("POST", desktopEndpoint, bytes.NewBuffer(jsonData), desktopHeaders)
-			if err != nil {
-				return "", fmt.Errorf("desktop download fallback failed: %w", err)
-			}
-		} else {
-			return "", fmt.Errorf("download request failed: %w", err)
-		}
+		return nil, fmt.Errorf("download request failed: %w", err)
 	}
 	code, _ := respMap["code"].(float64)
 	status, _ := respMap["status"].(float64)
 	if int(code) != 0 || int(status) != 200 {
-		return "", fmt.Errorf("download failed: code=%v, status=%v", code, status)
+		return nil, fmt.Errorf("download failed: code=%v, status=%v", code, status)
 	}
 	rawData := respMap["data"]
 	if rawData == nil {
-		return "", fmt.Errorf("download response data is empty")
+		return nil, fmt.Errorf("download response data is empty")
 	}
+
 	// 同步：data 为数组，直接带 download_url
 	if arr, ok := rawData.([]interface{}); ok && len(arr) > 0 {
 		if first, ok := arr[0].(map[string]interface{}); ok {
 			if u, _ := first["download_url"].(string); u != "" {
-				return u, nil
+				return &downloadLink{URL: u, Size: jsonInt64(first["size"]), UserAgent: usedUA, Cookie: cookieSnapshot}, nil
 			}
 		}
 	}
 	// 异步：data 为对象，含 task_id / task_sync / task_resp
 	if obj, ok := rawData.(map[string]interface{}); ok {
 		taskID, _ := obj["task_id"].(string)
-		_, _ = obj["task_sync"].(bool)
 		if taskResp, _ := obj["task_resp"].(map[string]interface{}); taskResp != nil {
 			if dataArr, _ := taskResp["data"].([]interface{}); len(dataArr) > 0 {
 				if first, _ := dataArr[0].(map[string]interface{}); first != nil {
 					if u, _ := first["download_url"].(string); u != "" {
-						return u, nil
+						return &downloadLink{URL: u, Size: jsonInt64(first["size"]), UserAgent: usedUA, Cookie: cookieSnapshot}, nil
 					}
 				}
 			}
 		}
 		if taskID != "" {
-			return qc.waitForDownloadTaskComplete(taskID)
+			u, size, waitErr := qc.waitForDownloadTaskComplete(taskID)
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			// 异步轮询可能耗时较长，期间 __puus 或许已轮换；直链在任务完成时才签发，
+			// 因此取当前的 Cookie 作为绑定身份，而不是本次请求开始时的快照。
+			return &downloadLink{URL: u, Size: size, UserAgent: usedUA, Cookie: qc.cookieHeader()}, nil
 		}
 	}
-	return "", fmt.Errorf("download response data is empty or invalid")
+	return nil, fmt.Errorf("download response data is empty or invalid")
 }
 
-// waitForDownloadTaskComplete 轮询下载任务直到完成，返回 download_url
-func (qc *QuarkClient) waitForDownloadTaskComplete(taskID string) (string, error) {
+// jsonInt64 宽松地把 JSON 数值字段取成 int64（夸克部分接口以字符串回传体积）。
+func jsonInt64(value interface{}) int64 {
+	switch v := value.(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0
+		}
+		return n
+	default:
+		return 0
+	}
+}
+
+// waitForDownloadTaskComplete 轮询下载任务直到完成，返回 download_url 与文件体积
+// 体积未知时返回 0，调用方据此决定是否启用分片并发。
+func (qc *QuarkClient) waitForDownloadTaskComplete(taskID string) (string, int64, error) {
 	const maxRetries = 60
 	retryInterval := 2 * time.Second
 	for i := 0; i < maxRetries; i++ {
@@ -2871,7 +2968,7 @@ func (qc *QuarkClient) waitForDownloadTaskComplete(taskID string) (string, error
 		reqURL := qc.baseURL + TASK + "?" + queryParams.Encode()
 		respMap, err := qc.makeRequest("GET", reqURL, nil, nil)
 		if err != nil {
-			return "", fmt.Errorf("query download task failed: %w", err)
+			return "", 0, fmt.Errorf("query download task failed: %w", err)
 		}
 		rawData := respMap["data"]
 		if rawData == nil {
@@ -2883,22 +2980,22 @@ func (qc *QuarkClient) waitForDownloadTaskComplete(taskID string) (string, error
 		}
 		status, _ := data["status"].(float64)
 		if status == 3 {
-			return "", fmt.Errorf("download task failed")
+			return "", 0, fmt.Errorf("download task failed")
 		}
 		if status == 2 {
 			if u, _ := data["download_url"].(string); u != "" {
-				return u, nil
+				return u, jsonInt64(data["size"]), nil
 			}
 			if arr, _ := data["data"].([]interface{}); len(arr) > 0 {
 				if first, _ := arr[0].(map[string]interface{}); first != nil {
 					if u, _ := first["download_url"].(string); u != "" {
-						return u, nil
+						return u, jsonInt64(first["size"]), nil
 					}
 				}
 			}
 		}
 	}
-	return "", fmt.Errorf("download task timeout after %d retries", maxRetries)
+	return "", 0, fmt.Errorf("download task timeout after %d retries", maxRetries)
 }
 
 // DownloadProgress 下载进度回调参数
@@ -2934,18 +3031,24 @@ func summarizeCookieHeaderForDebug(cookieHeader string) string {
 	return fmt.Sprintf("len=%d names=%v", len(cookieHeader), names)
 }
 
-// warnDownloadCookieIncomplete 在调试模式下提示：仅 __pus 时 OSS 回调鉴权常会 auth miss（需与网页一致的完整 Cookie）。
+// warnDownloadCookieIncomplete 提示 Cookie 不足以支撑会员下载通道。
+//
+// __puus 是会话与会员身份票据：缺了它，请求会被当成不完全登录，表现为
+// 「一直限速」或「下到一半 403」，看起来像网络问题。因此缺失时必须显式说出来，
+// 而不是只在 Debug 下顺带提示。只提示一次，避免目录下载刷屏。
 func (qc *QuarkClient) warnDownloadCookieIncomplete() {
-	if !qc.Debug {
+	cookies := qc.cookieSnapshot()
+	if _, ok := cookies["__puus"]; ok {
+		if qc.Debug && len(cookies) == 1 {
+			fmt.Fprintf(os.Stderr, "[调试][DownloadFile] 提示: 当前配置仅含 __pus；带 callback 的下载 URL 会校验完整 Cookie。请从浏览器 pan.quark.cn 复制「整段」Cookie（需含 _UP_*、tfstk、__puus 等）。\n")
+		}
 		return
 	}
-	if len(qc.cookies) != 1 {
+	if qc.warnedMissingPuus.Swap(true) {
 		return
 	}
-	if _, ok := qc.cookies["__pus"]; !ok {
-		return
-	}
-	fmt.Fprintf(os.Stderr, "[调试][DownloadFile] 提示: 当前配置仅含 __pus；带 callback 的下载 URL 会校验完整 Cookie。请从浏览器 pan.quark.cn 复制「整段」Cookie 写入 config 的 access_tokens（需含 _UP_*、tfstk、__puus 等），勿只保留 __pus。\n")
+	fmt.Fprintf(os.Stderr, "警告: Cookie 缺少 __puus，无法确认会员身份，下载很可能被限速或中途返回 403。"+
+		"请在浏览器登录 pan.quark.cn 后复制整段 Cookie 到 KUAKE_COOKIE（需含 __puus/__pus 等），详见 .env.example。\n")
 }
 
 func (qc *QuarkClient) debugLogDownloadRequest(req *http.Request) {
@@ -3018,10 +3121,12 @@ func (qc *QuarkClient) DownloadFile(fid, destPath, fileName string, progressCall
 	if err := validation.ValidFID().Validate(strings.TrimSpace(fid)); err != nil {
 		return err
 	}
-	downloadURL, err := qc.GetDownloadURL(fid)
+	link, err := qc.getDownloadLink(fid)
 	if err != nil {
 		return err
 	}
+	// 两条传输路径都要检查：缺 __puus 会让会员通道与直链签名同时失效
+	qc.warnDownloadCookieIncomplete()
 	// 若目标为目录或以分隔符结尾，则保存为 destPath/fileName
 	path := destPath
 	if path != "" && path != "." {
@@ -3053,80 +3158,137 @@ func (qc *QuarkClient) DownloadFile(fid, destPath, fileName string, progressCall
 	}
 	unlock := lockDownload(absoluteTarget)
 	defer unlock()
-	partialPath, err := prepareDownloadPartial(fid, absoluteTarget)
+	stateDir, err := stateDirectory(fid, absoluteTarget)
 	if err != nil {
 		return fmt.Errorf("prepare download state: %w", err)
 	}
-	var resumeOffset int64
-	if info, statErr := os.Stat(partialPath); statErr == nil && info.Mode().IsRegular() {
-		resumeOffset = info.Size()
+
+	// === 就地写前置处理 ===
+	// 字节直接落在最终目标路径上，所以动手之前必须确认：目标上已有的文件是不是
+	// 「我们自己没下完的产物」。判据是状态位图，而不是文件名或 .part 后缀——
+	// 位图缺失时，任何同名文件都属于外来数据，一律改名保留，绝不覆盖也绝不删除。
+	_, partsErr := os.Stat(statePartsPath(stateDir))
+	resuming := partsErr == nil
+	if resuming {
+		// 归属只认元数据：完成标记证明成品是我们写的，未完成位图证明残留物是我们的
+		if info, inspectErr := inspectDownloadState(stateDir, fid, absoluteTarget, link.Size); inspectErr != nil {
+			return inspectErr
+		} else if info.Complete {
+			if progressCallback != nil {
+				progressCallback(&DownloadProgress{Downloaded: link.Size, Total: link.Size})
+			}
+			return nil
+		} else {
+			resuming = info.Ours
+		}
+	}
+	// 本进程刚刚交付过同一目标：幂等返回，既不重复下载也不产生备份
+	if done, ok := completedDownloadSize(absoluteTarget); ok && (link.Size <= 0 || done == link.Size) {
+		if progressCallback != nil {
+			progressCallback(&DownloadProgress{Downloaded: done, Total: done})
+		}
+		return nil
+	}
+	if !resuming {
+		if _, statErr := os.Stat(absoluteTarget); statErr == nil {
+			// 不能用「尺寸恰好相等」判定完成：分片模式预分配出的稀疏空壳，表观尺寸
+			// 与成品无异，靠尺寸判断会把损坏文件当作已下载交付出去。
+			// 没有我们的进度或完成标记时，一律改名保留后重新下载。
+			backup, backupErr := backupExistingFile(absoluteTarget)
+			if backupErr != nil {
+				return backupErr
+			}
+			if backup != "" {
+				fmt.Fprintf(os.Stderr, "目标已存在同名文件，已改名保留为 %s\n", filepath.Base(backup))
+			}
+		}
 	}
 
+	// === 传输模式 ===
+	// 体积达标且并发数 > 1 时走 Range 分片并发；否则单连接顺序传输（前缀位图 PartSize==0）。
+	// 更小的文件与忽略 Range 的服务端，行为与旧版一致。
+	partSize := int64(0)
+	if link.Size >= MinParallelDownloadSize && downloadParallel() > 1 {
+		partSize = downloadPartSize()
+	}
+	state, loadErr := loadOrCreateDownloadParts(stateDir, absoluteTarget, fid, link.Size, partSize)
+	if loadErr != nil {
+		return loadErr
+	}
+	if state != nil && state.PartSize > 0 {
+		transferErr := qc.transferWithParts(link, fid, absoluteTarget, state, progressCallback)
+		switch {
+		case transferErr == nil:
+			if completeErr := state.markComplete(); completeErr != nil {
+				state.warnOnce(completeErr)
+			}
+			markDownloadCompleted(absoluteTarget, state.Total)
+			return nil
+		case errors.Is(transferErr, errRangeNotSupported):
+			// 服务端忽略 Range，分片不可行：清掉半成品与位图，退回单连接全量下载
+			state.discard()
+			if err := os.Remove(absoluteTarget); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("reset destination file: %w", err)
+			}
+			if state, loadErr = loadOrCreateDownloadParts(stateDir, absoluteTarget, fid, link.Size, 0); loadErr != nil {
+				return loadErr
+			}
+		default:
+			// 保留目标文件与位图，下次调用只补缺失的分片
+			return transferErr
+		}
+	}
+
+	var resumeOffset int64
+	if state != nil {
+		resumeOffset = state.Base
+	}
+	// 直链过期自救标记：只允许换链重来一次，避免与服务端形成重试死循环
+	renewAttempted := false
+	// 进度看门狗：取代固定整体超时，只在「连续无字节进展」时判定卡死
+	var watchdog *time.Timer
+	defer func() {
+		if watchdog != nil {
+			watchdog.Stop()
+		}
+	}()
+
 retryDownload:
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
+	if watchdog != nil {
+		watchdog.Stop()
+	}
+	watchdog = time.AfterFunc(streamStallTimeout, cancel)
+	req, err := http.NewRequestWithContext(ctx, "GET", link.URL, nil)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
 	if qc.Debug {
-		if rebuilt := req.URL.String(); rebuilt != downloadURL {
-			fmt.Fprintf(os.Stderr, "[调试][DownloadFile] 警告: http.NewRequest 解析后的 URL 与 API 原始 download_url 字节不一致（可能影响 OSS 签名）。apiLen=%d parsedLen=%d\n", len(downloadURL), len(rebuilt))
+		if rebuilt := req.URL.String(); rebuilt != link.URL {
+			fmt.Fprintf(os.Stderr, "[调试][DownloadFile] 警告: http.NewRequest 解析后的 URL 与 API 原始 download_url 字节不一致（可能影响 OSS 签名）。apiLen=%d parsedLen=%d\n", len(link.URL), len(rebuilt))
 		} else {
 			fmt.Fprintf(os.Stderr, "[调试][DownloadFile] URL 与 API 返回的 download_url 一致（未在客户端拼接或改写 query）\n")
 		}
 	}
-	// 与当前 Chrome 网盘页对齐；OSS 回调会校验 Referer/Cookie 等，与主 API 客户端（强制 HTTP/1.1）分离以免边缘策略差异。
-	const downloadChromeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
-	req.Header.Set("User-Agent", downloadChromeUA)
-	req.Header.Set("Referer", PAN_DOMAIN+"/")
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
-	req.Header.Set("Cache-Control", "no-cache")
-	req.Header.Set("Pragma", "no-cache")
-	req.Header.Set("Priority", "u=0, i")
-	req.Header.Set("Sec-Ch-Ua", `"Chromium";v="146", "Google Chrome";v="146", "Not_A Brand";v="24"`)
-	req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
-	req.Header.Set("Sec-Ch-Ua-Platform", `"Windows"`)
-	req.Header.Set("Sec-Fetch-Site", "same-site")
-	req.Header.Set("Sec-Fetch-Mode", "navigate")
-	req.Header.Set("Sec-Fetch-Dest", "iframe")
-	req.Header.Set("Sec-Fetch-User", "?1")
-	req.Header.Set("Upgrade-Insecure-Requests", "1")
-	keys := make([]string, 0, len(qc.cookies))
-	for k := range qc.cookies {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	cookieParts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		cookieParts = append(cookieParts, fmt.Sprintf("%s=%s", k, qc.cookies[k]))
-	}
-	if len(cookieParts) > 0 {
-		req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
-	}
+	// 取流必须复用申请直链时的身份（UA + Cookie 快照），否则上游判定签名无效或降级限速。
+	qc.setStreamHeaders(req, link)
 	if resumeOffset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", resumeOffset))
 	}
-	qc.warnDownloadCookieIncomplete()
 	qc.debugLogDownloadRequest(req)
 
-	client := &http.Client{
-		Timeout: 2 * time.Hour,
-		// 下载走 CDN/OSS，与 Chrome 一致启用 HTTP/2（勿复用主客户端里禁用 h2 的 Transport）
-		Transport: &http.Transport{
-			ForceAttemptHTTP2: true,
-		},
-	}
-	resp, err := client.Do(req)
+	// 取流走 CDN/OSS：使用启用 HTTP/2 的下载连接池（勿复用主 API 客户端里禁用 h2 的 Transport），
+	// 且不设 http.Client.Timeout —— 大文件必然超过任何固定值，生命周期交给 context。
+	resp, err := qc.streamClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("download request: %w", err)
 	}
 	qc.debugLogDownloadResponse(resp)
 	if resumeOffset > 0 && (resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable) {
 		_ = resp.Body.Close()
-		if err := os.Remove(partialPath); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("reset partial file: %w", err)
+		if err := os.Remove(absoluteTarget); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("reset destination file: %w", err)
 		}
 		resumeOffset = 0
 		goto retryDownload
@@ -3141,16 +3303,28 @@ retryDownload:
 				}
 				return fmt.Errorf("unexpected Content-Range start %d for full download", rangeStart)
 			}
-			if err := os.Remove(partialPath); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("reset partial file after Content-Range mismatch: %w", err)
+			if err := os.Remove(absoluteTarget); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("reset destination file after Content-Range mismatch: %w", err)
 			}
 			resumeOffset = 0
 			goto retryDownload
 		}
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		// 403 多半是直链签名或 __puus 到期：换一条链重来，而不是把整场下载判死。
+		if resp.StatusCode == http.StatusForbidden && !renewAttempted {
+			renewAttempted = true
+			// 先换票据再换链：403 多由 __puus 到期引起，只重签直链仍会拿到失效身份
+			_ = qc.refreshPuus()
+			fresh, renewErr := qc.getDownloadLink(fid)
+			if renewErr != nil {
+				return fmt.Errorf("download failed: status %d, body: %s; 重新获取下载链接也失败: %w", resp.StatusCode, string(body), renewErr)
+			}
+			link = fresh
+			goto retryDownload
+		}
 		errStr := fmt.Sprintf("download failed: status %d, body: %s", resp.StatusCode, string(body))
 		if resp.StatusCode == http.StatusForbidden && !qc.Debug {
 			errStr += "\n提示: 设置环境变量 KUake_DEBUG=1 可输出脱敏调试信息（URL 仅列 query 键名，Cookie 仅列名称，含响应头）。"
@@ -3168,19 +3342,22 @@ retryDownload:
 	} else {
 		flags |= os.O_TRUNC
 	}
-	out, err := os.OpenFile(partialPath, flags, 0o600)
+	out, err := os.OpenFile(absoluteTarget, flags, 0o600)
 	if err != nil {
-		return fmt.Errorf("open partial file: %w", err)
+		return fmt.Errorf("open destination file: %w", err)
 	}
+	// 期望总长优先取响应声明；服务端没给 Content-Length 时回落到下载接口的体积
 	var total int64 = -1
 	if resp.ContentLength >= 0 {
 		total = resumeOffset + resp.ContentLength
+	} else if link.Size > 0 {
+		total = link.Size
 	}
 	written := resumeOffset
 	if progressCallback != nil {
 		progressCallback(&DownloadProgress{Downloaded: written, Total: total})
 	}
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, downloadChunkBuffer)
 	for {
 		nr, errRead := resp.Body.Read(buf)
 		if nr > 0 {
@@ -3204,13 +3381,33 @@ retryDownload:
 	}
 	if err := out.Sync(); err != nil {
 		_ = out.Close()
-		return fmt.Errorf("sync partial file: %w", err)
+		return fmt.Errorf("sync destination file: %w", err)
 	}
 	if err := out.Close(); err != nil {
-		return fmt.Errorf("close partial file: %w", err)
+		return fmt.Errorf("close destination file: %w", err)
 	}
-	if err := installDownloadedFile(partialPath, path); err != nil {
-		return fmt.Errorf("finalize download: %w", err)
+	// 就地写没有「先复制临时文件再原子替换」这道保险，所以完整性必须在这里把关：
+	// 长度不足说明传输被截断，此时保留文件与位图让重试继续补写，绝不能装作完成。
+	if total > 0 {
+		info, statErr := os.Stat(absoluteTarget)
+		if statErr != nil {
+			return fmt.Errorf("verify download: %w", statErr)
+		}
+		if info.Size() != total {
+			return fmt.Errorf("incomplete download: got %d of %d bytes；重试将从断点继续", info.Size(), total)
+		}
+	}
+	finalSize := total
+	if finalSize <= 0 {
+		if info, statErr := os.Stat(absoluteTarget); statErr == nil {
+			finalSize = info.Size()
+		}
+	}
+	markDownloadCompleted(absoluteTarget, finalSize)
+	if state != nil {
+		if completeErr := state.markComplete(); completeErr != nil {
+			state.warnOnce(completeErr)
+		}
 	}
 	return nil
 }
